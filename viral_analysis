@@ -1,0 +1,280 @@
+################################################
+# Analysis for SCTLD Transcriptomes
+
+################################################
+# Uploaded Trinity assemblies and reads
+# Files are here: /path/to/01.Trinity_Assemblies
+rsync -avP <LOCAL_DATA_DIR>/PastPA3* <USER>@<CLUSTER_HOST>:/path/to/02.Raw_Reads
+
+################################################
+# Run GeNomad on Trinity Assemblies
+
+cd /path/to/00.Scripts/genomad
+nano genomad_trinity.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniforge3/envs/genomad
+DATABASE=/projectnb/viralecology/databases/genomad_latest/genomad_db
+OUTPUT=/path/to/04.GeNomad/Trinity_Genomad  # Specify the output file path
+INPUT=/path/to/01.Trinity_Assemblies  # Specify the output file path
+
+for f in $INPUT/*.fasta; do
+	name=$(basename $f .fasta)
+	genomad end-to-end $f $OUTPUT/${name}_genomad $DATABASE
+done
+
+
+################################################
+# Pool Viruses from Trinity Assembly
+cd /path/to/04.GeNomad/Trinity_Genomad
+conda activate utils
+
+# Compile viruses, move to new directory
+wd=/path/to/04.GeNomad/Trinity_Genomad
+for dir in $wd/*_all_genomad; do
+	name=$(basename $dir _genomad)
+	cd $dir
+	cd ${name}_summary
+	cp ${name}_virus.fna /path/to/04.GeNomad/All_Trinity_Viruses
+done
+
+
+# Rename fasta headers
+wd=/path/to/04.GeNomad/All_Trinity_Viruses
+for f in $wd/*.fna; do
+  name=$(basename "$f" _all_virus.fna)
+  sed "s/^>/>${name}_/g" "$f" > "${name}_final_VIR.fna"
+done
+
+cd /path/to/04.GeNomad/All_Trinity_Viruses
+cat *_final_VIR.fna > all_trinity_viruses_renamed.fna
+seqkit stats all_trinity_viruses_renamed.fna
+
+
+# Also pool taxonomy from Genomad Trinity
+wd=/path/to/04.GeNomad/Trinity_Genomad
+for dir in $wd/*_all_genomad; do
+	name=$(basename $dir _genomad)
+	cd $dir
+	cd ${name}_summary
+	cp ${name}_virus_summary.tsv /path/to/04.GeNomad/Trinity_Genomad_Summaries
+done
+
+# Add a column with the crl species
+for f in *.tsv; do
+	name=$(basename $f _trinity_all_virus_summary.tsv)
+	sed -i "s/$/\t${name}/" $f
+done
+
+# Concatenate
+cat *.tsv > All_SCTLD_MTR_virus_summary.tsv
+
+# Export
+scp -r <USER>@<CLUSTER_HOST>://path/to/04.GeNomad/Trinity_Genomad_Summaries/All_SCTLD_MTR_virus_summary.tsv <LOCAL_DEST_DIR>
+
+
+################################################
+# Run CheckV on Trinity Assembly Viruses
+
+# Check for duplicated sequences and remove:  
+conda activate utils
+cd /path/to/04.GeNomad/All_Trinity_Viruses
+seqkit rmdup -s all_trinity_viruses_renamed.fna > all_trinity_viruses_rmdup.fasta
+
+# Run checkv
+cd /path/to/00.Scripts/checkv
+
+nano checkV.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniconda3/envs/checkv
+wd=/path/to/04.GeNomad/All_Trinity_Viruses
+out=/path/to/05.ViralDB/CheckV
+db=/projectnb/viralecology/databases/checkv-db-v1.5
+
+checkv end_to_end $wd/all_trinity_viruses_rmdup.fasta $out -t 16 -d $db
+
+# Filter ≥ 50% completeness
+cd /path/to/05.ViralDB/CheckV
+awk -F'\t' 'NR>1 && $10>50 {print $1}' quality_summary.tsv > high_completeness_ids.txt
+
+# Pull from fastas
+seqkit grep -f high_completeness_ids.txt viruses.fna > HQ_viruses.fna
+seqkit grep -r -f high_completeness_ids.txt proviruses.fna > HQ_proviruses.fna
+
+# Concatenate the proviruses and other viruses
+cat HQ_viruses.fna HQ_proviruses.fna > Trinity_Viruses_HQ.fna
+
+# Remove any duplicated seqs
+seqkit rmdup -s Trinity_Viruses_HQ.fna > Trinity_Viruses_HQ_rmdup.fna
+
+seqkit stats Trinity_Viruses_HQ_rmdup.fna
+
+################################################
+# Dereplicate Trinity Assembly Viruses
+
+# Dereplicate Pooled Viruses with CheckV's rapid genome clustering based on pairwise ANI
+# First, create blast+ database:
+cd /path/to/00.Scripts/checkv
+nano makedb.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/anaconda3/envs/anvio-master
+wd=/path/to/05.ViralDB/CheckV
+makeblastdb=/nethome/<USER>/anaconda3/envs/anvio-master/bin/makeblastdb
+$makeblastdb -in $wd/Trinity_Viruses_HQ_rmdup.fna -dbtype nucl -out $wd/SCTLD_MTR_VIR_noDerep_db
+
+
+####################################################################################
+# Next, d megablast from blast+ package to perform all-vs-all blastn of sequences:
+cd /path/to/00.Scripts/checkv
+nano blastn.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/anaconda3/envs/anvio-master
+wd=/path/to/05.ViralDB/CheckV
+out=/path/to/05.ViralDB/MIUVIG_derep/blastout
+blastn=/nethome/<USER>/anaconda3/envs/anvio-master/bin/blastn
+$blastn -query $wd/Trinity_Viruses_HQ_rmdup.fna -db $wd/SCTLD_MTR_VIR_noDerep_db -outfmt '6 std qlen slen' -max_target_seqs 10000 -out $out/SCTLD_MTR_Trinity_blast.tsv -num_threads 32
+
+
+####################################################################################
+# Next, use megablast from blast+ package to perform all-vs-all blastn of sequences:
+cd /path/to/00.Scripts/checkv
+nano anicalc.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/anaconda3/envs/vRhyme
+anicalc=/nethome/<USER>/anaconda3/envs/vRhyme/bin/anicalc.py 
+blastout=/path/to/05.ViralDB/MIUVIG_derep/blastout
+$anicalc -i $blastout/SCTLD_MTR_Trinity_blast.tsv -o $blastout/SCTLD_MTR_Trinity_ani.tsv
+
+
+####################################################################################
+# Perform UCLUST-like clustering using the MIUVIG recommended-parameters (95% ANI + 85% AF):
+cd /path/to/00.Scripts/checkv
+nano aniclust.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/anaconda3/envs/vRhyme
+aniclust=/nethome/<USER>/anaconda3/envs/vRhyme/bin/aniclust.py 
+wd=/path/to/05.ViralDB/CheckV
+blastout=/path/to/05.ViralDB/MIUVIG_derep/blastout
+$aniclust --fna $wd/Trinity_Viruses_HQ_rmdup.fna --ani $blastout/SCTLD_MTR_Trinity_ani.tsv --out $blastout/SCTLD_MTR_Trinity_clusters.tsv --min_ani 95 --min_tcov 85 --min_qcov 0
+
+
+####################################################################################
+# Grab Colum 1 (representative seqs) and make a list
+cd /path/to/05.ViralDB/MIUVIG_derep/blastout
+awk '{print $1}' SCTLD_MTR_Trinity_clusters.tsv > MIUVIG_SCTLD_MTR_Trinity_.tsv
+cat MIUVIG_SCTLD_MTR_Trinity_.tsv | wc -l 
+
+# Make sure they are unique
+sort MIUVIG_SCTLD_MTR_Trinity_.tsv | uniq > MIUVIG_SCTLD_MTR_Trinity_unique.tsv
+cat MIUVIG_SCTLD_MTR_Trinity_unique.tsv | wc -l 
+
+# Collect them from original file
+conda activate utils
+wd=/path/to/05.ViralDB/MIUVIG_derep/blastout
+fasta=/path/to/05.ViralDB/CheckV/Trinity_Viruses_HQ_rmdup.fna
+out=/path/to/05.ViralDB/MIUVIG_derep/final_db
+seqkit grep -f $wd/MIUVIG_SCTLD_MTR_Trinity_unique.tsv $fasta >> $out/MIUVIG_SCTLD_MTR_Trinity_unique.fna
+
+# Make MIUVIG_SCTLD_voi_unique.fasta linear
+cd /path/to/05.ViralDB/MIUVIG_derep/final_db
+seqkit seq -w 0 MIUVIG_SCTLD_MTR_Trinity_unique.fna > MIUVIG_SCTLD_MTR_Trinity_unique_linear.fasta
+
+# Remove anything < 1000
+seqkit seq -m 1000 MIUVIG_SCTLD_MTR_Trinity_unique_linear.fasta -o MIUVIG_SCTLD_MTR_Trinity_1K_final.fasta
+
+################################################
+# Map Reads to dereplicated database
+cd /path/to/00.Scripts/bbmap
+
+nano bbmap.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniconda3/envs/bbmap_env
+reads=/path/to/02.QC_Reads            
+vdb=/path/to/05.ViralDB/MIUVIG_derep/final_db/MIUVIG_SCTLD_MTR_Trinity_1K_final.fasta
+bbmap=/nethome/<USER>/miniconda3/envs/bbmap_env/bin/bbmap.sh                                                                         
+out=/path/to/06.Mapping/bbmap_out
+for f in $reads/*_R1_clean_merged.fastq.gz; do
+  name=$(basename $f _R1_clean_merged.fastq.gz)
+  R2=${reads}/${name}_R2_clean_merged.fastq.gz
+  $bbmap \
+  ref=$vdb \
+  in1=$f \
+  in2=$R2 \
+  out=$out/${name}_mapped.sam 
+done
+
+
+################################################
+# Convert SAM files to BAM files
+cd /path/to/00.Scripts/bbmap
+
+nano SCTLD-CRL_Sam2Bam.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniconda3/envs/samtools
+sams=/path/to/06.Mapping/bbmap_out
+bams=/path/to/06.Mapping/bbmap_out
+for f in $sams/*.sam ; do
+  name=$(basename $f _mapped.sam)
+  samtools sort -o $bams/${name}.aln.sort.bam $sams/${name}_mapped.sam;
+  samtools index $bams/${name}.aln.sort.bam
+done
+
+
+####################################################################################
+# Run IDXSTATS, calculate coverage
+cd /path/to/00.Scripts/bbmap
+
+nano idxstats.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniconda3/envs/samtools
+wd=/path/to/06.Mapping/bbmap_out
+for f in $wd/*.aln.sort.bam; do
+	name=$(basename $f .aln.sort.bam)
+	samtools idxstats $f > $wd/${name}.idxstats.tsv
+done
+
+# Compile new files
+cd /path/to/06.Mapping/bbmap_out
+mkdir SCTLD_MTR_idxstats
+mv *.idxstats.tsv SCTLD_MTR_idxstats
+cd SCTLD_MTR_idxstats
+
+# Add a column with the Sample ID to each idxstats file
+for f in *.tsv; do
+	name=$(basename $f .idxstats.tsv)
+	sed -i "s/$/\t${name}/" $f
+done
+
+# Concatenate TSV files
+cat *.tsv > SCTLD_MTR_IDXSTATS.tsv
+
+# Export
+scp -r <USER>@<CLUSTER_HOST>://path/to/06.Mapping/bbmap_out/SCTLD_MTR_idxstats/SCTLD_MTR_IDXSTATS.tsv <LOCAL_DEST_DIR>
+
+
+####################################################################################
+# Run seqkit stats
+
+cd /path/to/00.Scripts/seqkit
+nano seqkitstats.sh
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate /nethome/<USER>/miniconda3/envs/utils
+wd=/path/to/02.QC_Reads
+out_file="/path/to/02.QC_Reads/fastq_read_counts.tsv"
+for f in $wd/*.gz; do
+	name=$(basename $f _clean_merged.fastq.gz)
+	total=$(seqkit stats -T "$f" | awk 'NR>1 {print $4}')
+	echo -e "$name\t$total" >> $out_file
+done
+
+
+scp -r <USER>@<CLUSTER_HOST>://path/to/02.QC_Reads/fastq_read_counts.tsv  <LOCAL_DEST_DIR>
